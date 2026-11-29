@@ -1,0 +1,109 @@
+name: Java CI and Docker delivery
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Test, package and archive JAR
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout sources
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Set up Java 17 and cache Maven dependencies
+        id: java
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: maven
+          cache-dependency-path: pom.xml
+      - name: Build with dependency downloads on cache miss
+        if: steps.java.outputs.cache-hit != 'true'
+        run: mvn --batch-mode --no-transfer-progress clean verify
+      - name: Reuse restored dependencies without network downloads
+        if: steps.java.outputs.cache-hit == 'true'
+        run: mvn --offline --batch-mode --no-transfer-progress clean verify
+      - name: Smoke-test executable JAR
+        run: python3 scripts/smoke.py -- java -jar target/release-batch-planner.jar
+      - name: Record artifact checksum
+        run: sha256sum target/release-batch-planner.jar > target/SHA256SUMS
+      - name: Save JAR, checksum and test reports
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-batch-planner-${{ github.sha }}
+          path: |
+            target/release-batch-planner.jar
+            target/SHA256SUMS
+            target/surefire-reports/
+          if-no-files-found: error
+          retention-days: 90
+      - name: Write build summary
+        env:
+          CACHE_HIT: ${{ steps.java.outputs.cache-hit }}
+        run: |
+          {
+            echo "### Java 17 build"
+            echo "Maven cache hit: $CACHE_HIT"
+            echo "Unit tests and 8 CLI smoke checks passed; executable JAR attached."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  docker:
+    name: Build, publish and verify container
+    needs: build
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout sources
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Log in to GHCR with temporary GITHUB_TOKEN
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build, tag and push multistage image
+        id: image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: Dockerfile
+          platforms: linux/amd64
+          push: true
+          tags: |
+            ghcr.io/1beattrue/release-batch-planner:1.0.0
+            ghcr.io/1beattrue/release-batch-planner:sha-${{ github.sha }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/1beattrue/release-batch-planner
+            org.opencontainers.image.revision=${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - name: Pull published image and test its CLI
+        env:
+          IMAGE: ghcr.io/1beattrue/release-batch-planner@${{ steps.image.outputs.digest }}
+        run: |
+          docker pull "$IMAGE"
+          python3 scripts/smoke.py -- docker run --rm "$IMAGE"
+          docker run --rm --entrypoint sh "$IMAGE" -c 'test "$(id -u)" = 10001 && ! command -v mvn && ! command -v javac && test ! -d /workspace && test -f /app/app.jar'
+      - name: Write publication summary
+        env:
+          DIGEST: ${{ steps.image.outputs.digest }}
+        run: |
+          {
+            echo "### Published container"
+            echo 'Tag: ghcr.io/1beattrue/release-batch-planner:sha-${{ github.sha }}'
+            echo "Digest: $DIGEST"
+            echo "Published image pulled and passed 8 smoke checks; non-root JRE runtime verified."
+          } >> "$GITHUB_STEP_SUMMARY"
