@@ -1,5 +1,3 @@
-#!/usr/bin/env python3
-"""Exercise the same CLI contract for a local JAR and a pulled container."""
 import subprocess
 import sys
 

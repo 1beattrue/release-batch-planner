@@ -6,6 +6,13 @@
 Она только выводит план; реальные системы не меняет. Код приложения написан
 для этой работы и не копирует учебный пример из модуля.
 
+## Структура кода
+
+- `RolloutPlan` - неизменяемая модель результата.
+- `ReleasePlanner` - проверка параметров и расчёт партий без ввода-вывода.
+- `Main` - разбор аргументов, вывод результата и коды завершения.
+- `ReleasePlannerTest` и `MainTest` проверяют расчёт и консольный контракт отдельно.
+
 ## Сборка и запуск Java
 
 Нужны JDK 17+, Maven 3.9+ и Python 3 для smoke-проверок.
@@ -52,8 +59,7 @@ JUnit проверяет остаток партии, деление нацел�
 
 Используются официальные `actions/checkout`, `actions/setup-java`,
 `actions/upload-artifact`, `docker/setup-buildx-action`, `docker/login-action`
-и `docker/build-push-action`. Версии зафиксированы полными SHA; номера релизов
-указаны комментариями. У build только `contents: read`; `packages: write`
+и `docker/build-push-action`. Версии зафиксированы полными SHA. У build только `contents: read`; `packages: write`
 выдано только job публикации. Долгоживущий PAT в секретах не требуется.
 
 ## Docker: локальная сборка
