@@ -10,7 +10,7 @@ cases = [
     (["1.0.0", "10", "3"], 0, "Release: 1.0.0\nReplicas: 10\nBatch size: 3\nBatches: [3, 3, 3, 1]\n"),
     (["2.1.0", "12", "4"], 0, "Release: 2.1.0\nReplicas: 12\nBatch size: 4\nBatches: [4, 4, 4]\n"),
     (["0.0.0", "1", "1"], 0, "Release: 0.0.0\nReplicas: 1\nBatch size: 1\nBatches: [1]\n"),
-    ([], 2, "Usage:"),
+    (["1.0.0"], 2, "Usage:"),
     (["v1.0.0", "10", "3"], 2, "ERROR:"),
     (["1.0.0", "0", "1"], 2, "ERROR:"),
     (["1.0.0", "10", "11"], 2, "ERROR:"),

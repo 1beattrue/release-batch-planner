@@ -1,109 +1,275 @@
-name: Java CI and Docker delivery
+name: Kotlin CI and Ansible delivery
 
 on:
   push:
+    branches: [main]
   pull_request:
   workflow_dispatch:
 
 permissions:
   contents: read
 
+concurrency:
+  group: planner-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  IMAGE: ghcr.io/1beattrue/release-batch-planner
+
 jobs:
-  build:
-    name: Test, package and archive JAR
+  sast:
+    name: CodeQL security analysis
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      security-events: write
     steps:
-      - name: Checkout sources
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-      - name: Set up Java 17 and cache Maven dependencies
-        id: java
-        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880
         with:
           distribution: temurin
           java-version: '17'
           cache: maven
-          cache-dependency-path: pom.xml
-      - name: Build with dependency downloads on cache miss
-        if: steps.java.outputs.cache-hit != 'true'
-        run: mvn --batch-mode --no-transfer-progress clean verify
-      - name: Reuse restored dependencies without network downloads
-        if: steps.java.outputs.cache-hit == 'true'
-        run: mvn --offline --batch-mode --no-transfer-progress clean verify
-      - name: Smoke-test executable JAR
-        run: python3 scripts/smoke.py -- java -jar target/release-batch-planner.jar
-      - name: Record artifact checksum
-        run: sha256sum target/release-batch-planner.jar > target/SHA256SUMS
-      - name: Save JAR, checksum and test reports
+      - uses: github/codeql-action/init@819595899d1cfe1cc8699600736abce75d59edb3
+        with:
+          languages: java-kotlin
+          build-mode: manual
+          queries: security-extended
+      - name: Compile Kotlin for CodeQL extraction
+        run: mvn --batch-mode --no-transfer-progress -Dkotlin.compiler.daemon=false clean compile
+      - uses: github/codeql-action/analyze@819595899d1cfe1cc8699600736abce75d59edb3
+        with:
+          output: target/codeql
+      - name: Block delivery on SAST findings
+        run: python3 scripts/check_sarif.py target/codeql
+      - name: Save SAST report
+        if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: release-batch-planner-${{ github.sha }}
+          name: security-codeql
+          path: target/codeql/
+          retention-days: 90
+
+  secrets:
+    name: Gitleaks full history scan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Scan all commits with redacted findings
+        run: |
+          mkdir -p target/security
+          docker run --rm -v "$PWD:/repo" ghcr.io/gitleaks/gitleaks:v8.30.1 git /repo --log-opts=--all --redact --report-format json --report-path /repo/target/security/gitleaks.json
+      - name: Save redacted secret scan report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: security-gitleaks
+          path: target/security/
+          retention-days: 90
+
+  quality:
+    name: Dockerfile and Ansible checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.13'
+      - name: Install pinned IaC checkers
+        run: |
+          python -m pip install -r automation/requirements-ci.txt
+          ansible-galaxy collection install -r ansible/requirements.yml
+      - name: Validate Ansible and Dockerfile
+        run: |
+          mkdir -p target/quality
+          ansible-lint --nocolor ansible/ > target/quality/ansible-lint.txt 2>&1
+          docker run --rm -i ghcr.io/hadolint/hadolint:v2.16.1 hadolint --format json - < Dockerfile > target/quality/hadolint.json
+      - name: Save IaC reports
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: quality-iac
+          path: target/quality/
+          retention-days: 90
+
+  tests:
+    name: Unit, HTTP and dependency checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: maven
+      - name: Verify formatting, tests, executable JAR and dependency SBOM
+        run: |
+          mvn --batch-mode --no-transfer-progress clean verify
+          python3 scripts/smoke.py -- java -jar target/release-batch-planner.jar
+          python3 -c 'import json; d=json.load(open("target/bom.json")); assert len(d["components"]) > 0 and d.get("dependencies"), "Incomplete dependency SBOM"'
+      - name: Scan direct and transitive runtime dependencies
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25
+        with:
+          version: v0.77.0
+          scan-type: sbom
+          scan-ref: target/bom.json
+          format: json
+          output: target/sca.json
+          severity: HIGH,CRITICAL
+          exit-code: '1'
+      - name: Save JAR, tests, SBOM and dependency results
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: tests-and-sca
           path: |
             target/release-batch-planner.jar
-            target/SHA256SUMS
             target/surefire-reports/
-          if-no-files-found: error
+            target/bom.json
+            target/sca.json
           retention-days: 90
-      - name: Write build summary
-        env:
-          CACHE_HIT: ${{ steps.java.outputs.cache-hit }}
-        run: |
-          {
-            echo "### Java 17 build"
-            echo "Maven cache hit: $CACHE_HIT"
-            echo "Unit tests and 8 CLI smoke checks passed; executable JAR attached."
-          } >> "$GITHUB_STEP_SUMMARY"
 
-  docker:
-    name: Build, publish and verify container
-    needs: build
+  container:
+    name: Container E2E and scan (${{ matrix.arch }})
+    needs: tests
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Build multistage image once
+        run: |
+          docker build --label "org.opencontainers.image.source=https://github.com/${{ github.repository }}" --label "org.opencontainers.image.revision=${{ github.sha }}" -t planner:tested .
+      - name: Test actual container over HTTP and verify runtime
+        run: |
+          mkdir -p target/container
+          trap 'docker logs planner-e2e > target/container/server.log 2>&1; docker rm -f planner-e2e' EXIT
+          docker run -d --name planner-e2e --read-only --tmpfs /tmp:rw,noexec,nosuid,size=64m --cap-drop ALL --security-opt no-new-privileges:true --memory 256m --pids-limit 128 -p 127.0.0.1:8082:8080 planner:tested
+          curl --retry 30 --retry-all-errors --retry-connrefused --retry-delay 1 --fail http://127.0.0.1:8082/health
+          python3 scripts/e2e.py --base-url http://127.0.0.1:8082 --report target/container/e2e-results.xml
+          python3 scripts/smoke.py -- docker run --rm planner:tested
+          docker run --rm --entrypoint sh planner:tested -c 'test "$(id -u)" = 10001 && ! command -v mvn && ! command -v javac && test ! -d /workspace && test -f /app/app.jar'
+      - name: Scan the runtime image
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25
+        with:
+          version: v0.77.0
+          image-ref: planner:tested
+          format: json
+          output: target/container/trivy-image.json
+          severity: HIGH,CRITICAL
+          exit-code: '1'
+      - name: Export the tested image without rebuilding
+        run: docker save planner:tested | gzip > target/image.tar.gz
+      - name: Save tested image for publication
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: image-${{ matrix.arch }}
+          path: target/image.tar.gz
+          retention-days: 1
+          compression-level: 0
+      - name: Save container evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: container-evidence-${{ matrix.arch }}
+          path: target/container/
+          retention-days: 90
+
+  publish:
+    name: Publish verified multiarch image
+    needs: [sast, secrets, quality, tests, container]
     if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
       contents: read
       packages: write
+    outputs:
+      image: ${{ steps.publish.outputs.image }}
     steps:
-      - name: Checkout sources
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069
-      - name: Log in to GHCR with temporary GITHUB_TOKEN
-        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          pattern: image-*
+          path: images
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Build, tag and push multistage image
-        id: image
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc
+      - name: Publish exactly the tested images and create versioned manifest
+        id: publish
+        env:
+          REVISION: ${{ github.sha }}
+        run: |
+          for arch in amd64 arm64; do
+            docker load -i "images/image-$arch/image.tar.gz"
+            docker tag planner:tested "$IMAGE:sha-$REVISION-$arch"
+            docker push "$IMAGE:sha-$REVISION-$arch"
+          done
+          docker buildx imagetools create --tag "$IMAGE:sha-$REVISION" "$IMAGE:sha-$REVISION-amd64" "$IMAGE:sha-$REVISION-arm64"
+          digest=$(docker buildx imagetools inspect "$IMAGE:sha-$REVISION" --format '{{json .Manifest.Digest}}' | tr -d '"')
+          test -n "$digest"
+          echo "image=$IMAGE@$digest" >> "$GITHUB_OUTPUT"
+          mkdir -p evidence
+          printf '%s\n' "$IMAGE@$digest" > evidence/image.txt
+          docker buildx imagetools inspect "$IMAGE@$digest" > evidence/manifest.txt
+          printf '### Published image\n%s:sha-%s\n\nDigest: %s\n' "$IMAGE" "$REVISION" "$digest" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          context: .
-          file: Dockerfile
-          platforms: linux/amd64
-          push: true
-          tags: |
-            ghcr.io/1beattrue/release-batch-planner:1.0.0
-            ghcr.io/1beattrue/release-batch-planner:sha-${{ github.sha }}
-          labels: |
-            org.opencontainers.image.source=https://github.com/1beattrue/release-batch-planner
-            org.opencontainers.image.revision=${{ github.sha }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
-      - name: Pull published image and test its CLI
+          name: publication
+          path: evidence/
+          retention-days: 90
+
+  deploy:
+    name: Deploy to sysadmin VM and verify idempotency
+    needs: publish
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: [self-hosted, Linux, ARM64, release-planner-deploy]
+    timeout-minutes: 20
+    environment: sysadmin-vm
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Deploy published digest and repeat Ansible unchanged
         env:
-          IMAGE: ghcr.io/1beattrue/release-batch-planner@${{ steps.image.outputs.digest }}
+          APP_IMAGE: ${{ needs.publish.outputs.image }}
+          APP_PORT: '8082'
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          DEPLOY_KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+        run: bash scripts/deploy.sh
+      - name: Save deployment and idempotency evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: deployment
+          path: target/deploy/
+          retention-days: 90
+      - name: Summarize successful deployment
         run: |
-          docker pull "$IMAGE"
-          python3 scripts/smoke.py -- docker run --rm "$IMAGE"
-          docker run --rm --entrypoint sh "$IMAGE" -c 'test "$(id -u)" = 10001 && ! command -v mvn && ! command -v javac && test ! -d /workspace && test -f /app/app.jar'
-      - name: Write publication summary
-        env:
-          DIGEST: ${{ steps.image.outputs.digest }}
-        run: |
-          {
-            echo "### Published container"
-            echo 'Tag: ghcr.io/1beattrue/release-batch-planner:sha-${{ github.sha }}'
-            echo "Digest: $DIGEST"
-            echo "Published image pulled and passed 8 smoke checks; non-root JRE runtime verified."
-          } >> "$GITHUB_STEP_SUMMARY"
+          printf '### Remote deployment verified\nAnsible second run: changed=0. Nine HTTP E2E checks passed on the separate Linux VM.\n' >> "$GITHUB_STEP_SUMMARY"

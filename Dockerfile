@@ -4,9 +4,16 @@ COPY pom.xml .
 COPY src ./src
 RUN mvn --batch-mode --no-transfer-progress clean verify
 
-FROM eclipse-temurin:17-jre-jammy AS runtime
+FROM eclipse-temurin:17-jre-noble AS runtime
+ARG LIBC_VERSION=2.39-0ubuntu8.13
 WORKDIR /app
-RUN groupadd --gid 10001 app && useradd --uid 10001 --gid app --no-create-home app
+RUN sed -i 's|http://|https://|g' /etc/apt/sources.list.d/ubuntu.sources \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends libc6=${LIBC_VERSION} libc-bin=${LIBC_VERSION} locales=${LIBC_VERSION} \
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd --gid 10001 app \
+    && useradd --uid 10001 --gid app --no-create-home app
 COPY --from=build --chown=10001:10001 /workspace/target/release-batch-planner.jar /app/app.jar
 USER 10001:10001
-ENTRYPOINT ["java", "-jar", "/app/app.jar"]
+EXPOSE 8080
+ENTRYPOINT ["java", "-XX:MaxRAMPercentage=75.0", "-jar", "/app/app.jar"]

@@ -2,3 +2,8 @@ target/
 .idea/
 *.iml
 .DS_Store
+.env
+.venv/
+__pycache__/
+.ansible/
+evidence/private/

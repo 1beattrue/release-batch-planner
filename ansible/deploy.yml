@@ -1,0 +1,67 @@
+---
+- name: Deploy the verified release planner image
+  hosts: all
+  gather_facts: false
+  vars:
+    app_image: "{{ lookup('ansible.builtin.env', 'APP_IMAGE') }}"
+    app_port: "{{ lookup('ansible.builtin.env', 'APP_PORT') | default('8082', true) | int }}"
+  tasks:
+    - name: Validate immutable image reference and published port
+      ansible.builtin.assert:
+        that:
+          - app_image is match('^ghcr\.io/1beattrue/release-batch-planner@sha256:[a-f0-9]{64}$')
+          - app_port | int >= 1024
+          - app_port | int <= 65535
+        quiet: true
+
+    - name: Run the published image with bounded resources
+      community.docker.docker_container:
+        name: release-batch-planner
+        image: "{{ app_image }}"
+        pull: missing
+        state: started
+        restart_policy: unless-stopped
+        published_ports:
+          - "{{ app_port }}:8080"
+        env:
+          PORT: "8080"
+        user: "10001:10001"
+        read_only: true
+        tmpfs:
+          - /tmp:rw,noexec,nosuid,size=64m
+        cap_drop:
+          - ALL
+        security_opts:
+          - no-new-privileges:true
+        memory: 256M
+        pids_limit: 128
+        log_driver: json-file
+        log_options:
+          max-size: 10m
+          max-file: "3"
+
+    - name: Verify that the service is ready on the deployment host
+      ansible.builtin.uri:
+        url: "http://127.0.0.1:{{ app_port }}/health"
+        return_content: true
+        status_code: 200
+      register: app_health
+      until: app_health.status == 200 and app_health.json.status == 'ok'
+      retries: 20
+      delay: 2
+      changed_when: false
+
+    - name: Verify a real planning scenario after deployment
+      ansible.builtin.uri:
+        url: "http://127.0.0.1:{{ app_port }}/api/plans"
+        method: POST
+        body_format: json
+        body:
+          version: 2.0.0
+          replicas: 10
+          batchSize: 3
+        return_content: true
+        status_code: 200
+      register: deployed_plan
+      failed_when: deployed_plan.status != 200 or deployed_plan.json.batches != [3, 3, 3, 1]
+      changed_when: false
